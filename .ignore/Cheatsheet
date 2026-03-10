@@ -1,1 +1,1 @@
-uv run --no-sync python corridorkey_cli.py --action wizard --win_path "Z:\CorridorKey_test"
+uv run --no-sync python corridorkey_cli.py --action wizard --win_path "Z:\Key Tests\01"
