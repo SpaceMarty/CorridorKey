@@ -608,21 +608,38 @@ def run_inference(clips, device=None, backend=None, max_frames=None):
         else:
             alpha_files = sorted([f for f in os.listdir(clip.alpha_asset.path) if is_image_file(f)])
 
-        for i in range(num_frames):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        _gpu_lock = threading.Lock()
+
+        import torch
+        prev_cv2_threads = cv2.getNumThreads()
+        prev_torch_threads = torch.get_num_threads()
+
+        is_video = bool(input_cap or alpha_cap)
+        max_num_workers = 1 if is_video else min(32, (os.cpu_count() or 1) + 4)
+        logger.info(f"Using ThreadPoolExecutor with {max_num_workers} workers.")
+
+        if not is_video:
+            cv2.setNumThreads(0)
+            torch.set_num_threads(1)
+            os.environ["OPENEXR_NUM_THREADS"] = "1"
+
+        def _process_single_frame(i: int):
             if i % 10 == 0:
                 print(f"  Frame {i}/{num_frames}...", end="\r")
 
             # 1. Read Input
             img_srgb = None
             input_stem = f"{i:05d}"
-
-            # Use the user-defined gamma
             input_is_linear = user_input_is_linear
 
+            # IO is strictly locked to prevent scramble if using VideoCapture
             if input_cap:
                 ret, frame = input_cap.read()
                 if not ret:
-                    break
+                    return False
                 img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 img_srgb = img_rgb.astype(np.float32) / 255.0
                 input_stem = f"{i:05d}"
@@ -634,14 +651,13 @@ def run_inference(clips, device=None, backend=None, max_frames=None):
                 if is_exr:
                     img_linear = cv2.imread(fpath, cv2.IMREAD_UNCHANGED)
                     if img_linear is None:
-                        continue
+                        return False
                     img_linear_rgb = cv2.cvtColor(img_linear, cv2.COLOR_BGR2RGB)
-                    # Support overriding EXR behavior if user picked 's'
                     img_srgb = np.maximum(img_linear_rgb, 0.0)
                 else:
                     img_bgr = cv2.imread(fpath)
                     if img_bgr is None:
-                        continue
+                        return False
                     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
                     img_srgb = img_rgb.astype(np.float32) / 255.0
 
@@ -650,14 +666,14 @@ def run_inference(clips, device=None, backend=None, max_frames=None):
             if alpha_cap:
                 ret, frame = alpha_cap.read()
                 if not ret:
-                    break
+                    return False
                 mask_linear = frame[:, :, 2].astype(np.float32) / 255.0
             else:
                 fpath = os.path.join(clip.alpha_asset.path, alpha_files[i])
                 mask_in = cv2.imread(fpath, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_UNCHANGED)
 
                 if mask_in is None:
-                    continue
+                    return False
 
                 if mask_in.ndim == 3:
                     if mask_in.shape[2] == 3:
@@ -679,57 +695,56 @@ def run_inference(clips, device=None, backend=None, max_frames=None):
                     mask_linear, (img_srgb.shape[1], img_srgb.shape[0]), interpolation=cv2.INTER_LINEAR
                 )
 
-            # 3. Process
+            # 3. Pre-process mapping (CPU)
             USE_STRAIGHT_MODEL = True
-            res = engine.process_frame(
-                img_srgb,
-                mask_linear,
-                input_is_linear=input_is_linear,
+            inp_t, h, w = engine.preprocess(img_srgb, mask_linear, input_is_linear=input_is_linear)
+
+            # 4. Infer (GPU locked)
+            with _gpu_lock:
+                pred_alpha, pred_fg = engine.infer(inp_t, refiner_scale=refiner_scale)
+
+            # 5. Post-process mapping (CPU)
+            res = engine.postprocess(
+                pred_alpha, pred_fg, h, w,
                 fg_is_straight=USE_STRAIGHT_MODEL,
                 despill_strength=despill_strength,
                 auto_despeckle=auto_despeckle,
                 despeckle_size=despeckle_size,
-                refiner_scale=refiner_scale,
             )
 
-            pred_fg = res["fg"]  # sRGB
-            pred_alpha = res["alpha"]  # Linear
-
-            # 4. Save (EXR DWAB Half-Float)
-
-            # Compression Params
+            # 6. Save (EXR DWAB Half-Float)
             exr_flags = [
                 cv2.IMWRITE_EXR_TYPE,
                 cv2.IMWRITE_EXR_TYPE_HALF,
-                # DWAB fails. PXR24 verified as smallest working format (46KB vs ZIP 56KB vs B44A 688KB)
                 cv2.IMWRITE_EXR_COMPRESSION,
                 cv2.IMWRITE_EXR_COMPRESSION_PXR24,
             ]
 
-            # Save FG
-            # pred_fg is RGB 0-1 float. Convert to BGR for OpenCV
-            fg_bgr = cv2.cvtColor(pred_fg, cv2.COLOR_RGB2BGR)
+            fg_bgr = cv2.cvtColor(res["fg"], cv2.COLOR_RGB2BGR)
             cv2.imwrite(os.path.join(fg_dir, f"{input_stem}.exr"), fg_bgr, exr_flags)
 
-            # Save Matte
-            if pred_alpha.ndim == 3:
-                pred_alpha = pred_alpha[:, :, 0]
-            # Matte is single channel linear float
-            cv2.imwrite(os.path.join(matte_dir, f"{input_stem}.exr"), pred_alpha, exr_flags)
+            p_alpha = res["alpha"]
+            if p_alpha.ndim == 3:
+                p_alpha = p_alpha[:, :, 0]
+            cv2.imwrite(os.path.join(matte_dir, f"{input_stem}.exr"), p_alpha, exr_flags)
 
-            # 5. Generate Reference Comp
-            comp_srgb = res["comp"]
-            # Save Comp (PNG 8-bit)
-            comp_bgr = cv2.cvtColor((np.clip(comp_srgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            comp_bgr = cv2.cvtColor((np.clip(res["comp"], 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
             cv2.imwrite(os.path.join(comp_dir, f"{input_stem}.png"), comp_bgr)
 
-            # 6. Save Processed (RGBA EXR)
             if "processed" in res:
-                # Result is RGBA
-                proc_rgba = res["processed"]
-                # Convert to BGRA for OpenCV
-                proc_bgra = cv2.cvtColor(proc_rgba, cv2.COLOR_RGBA2BGRA)
+                proc_bgra = cv2.cvtColor(res["processed"], cv2.COLOR_RGBA2BGRA)
                 cv2.imwrite(os.path.join(proc_dir, f"{input_stem}.exr"), proc_bgra, exr_flags)
+                
+            return True
+
+        with ThreadPoolExecutor(max_workers=max_num_workers) as executor:
+            futures = [executor.submit(_process_single_frame, i) for i in range(num_frames)]
+            for fut in as_completed(futures):
+                fut.result()
+
+        if not is_video:
+            cv2.setNumThreads(prev_cv2_threads)
+            torch.set_num_threads(prev_torch_threads)
 
         print("")
         if input_cap:
